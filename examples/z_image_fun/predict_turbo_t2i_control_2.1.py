@@ -1,5 +1,7 @@
 import os
 import sys
+import argparse
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -91,6 +93,52 @@ seed                = 43
 num_inference_steps = 8
 lora_weight         = 0.55
 save_path           = "samples/z-image-t2i-control"
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Z-Image Turbo ControlNet batch generation")
+    parser.add_argument("--model_name", type=str, default=model_name, help="base model directory path")
+    parser.add_argument("--transformer_path", type=str, default=transformer_path, help="controlnet transformer checkpoint path")
+    parser.add_argument("--control_image", type=str, default=control_image, help="single control image file or control image directory")
+    parser.add_argument("--prompt", type=str, default=prompt, help="single prompt text or prompt directory")
+    parser.add_argument("--save_path", type=str, default=save_path, help="output directory")
+    return parser.parse_args()
+
+
+def is_dir_path(path_str):
+    return path_str is not None and os.path.isdir(path_str)
+
+
+def build_batch_inputs(control_image_path, prompt_path):
+    if not (is_dir_path(control_image_path) and is_dir_path(prompt_path)):
+        return [{"name": "single", "control_image": control_image_path, "prompt": prompt_path}]
+
+    prompt_dir = Path(prompt_path)
+    control_dir = Path(control_image_path)
+
+    prompt_files = {p.stem: p for p in prompt_dir.iterdir() if p.is_file() and p.suffix.lower() == ".txt"}
+    control_files = {p.stem: p for p in control_dir.iterdir() if p.is_file()}
+    common_keys = sorted(set(prompt_files.keys()) & set(control_files.keys()))
+    if not common_keys:
+        raise ValueError(
+            f"No matched filename stem found between prompt dir [{prompt_path}] and control dir [{control_image_path}]"
+        )
+
+    batch_inputs = []
+    for key in common_keys:
+        with open(prompt_files[key], "r", encoding="utf-8") as f:
+            prompt_text = f.read().strip()
+        batch_inputs.append(
+            {"name": key, "control_image": str(control_files[key]), "prompt": prompt_text}
+        )
+    return batch_inputs
+
+
+args = parse_args()
+model_name = args.model_name
+transformer_path = args.transformer_path
+save_path = args.save_path
+batch_inputs = build_batch_inputs(args.control_image, args.prompt)
 
 device = set_multi_gpus_devices(ulysses_degree, ring_degree)
 config = OmegaConf.load(config_path)
@@ -201,50 +249,58 @@ generator = torch.Generator(device=device).manual_seed(seed)
 if lora_path is not None:
     pipeline = merge_lora(pipeline, lora_path, lora_weight, device=device, dtype=weight_dtype)
 
-with torch.no_grad():
-    if inpaint_image is not None:
-        inpaint_image = get_image_latent(inpaint_image, sample_size=sample_size)[:, :, 0]
-    else:
-        inpaint_image = torch.zeros([1, 3, sample_size[0], sample_size[1]])
+def run_single_generation(prompt_text, control_image_path):
+    with torch.no_grad():
+        if inpaint_image is not None:
+            inpaint_latent = get_image_latent(inpaint_image, sample_size=sample_size)[:, :, 0]
+        else:
+            inpaint_latent = torch.zeros([1, 3, sample_size[0], sample_size[1]])
 
-    if mask_image is not None:
-        mask_image = get_image_latent(mask_image, sample_size=sample_size)[:, :1, 0]
-    else:
-        mask_image = torch.ones([1, 1, sample_size[0], sample_size[1]]) * 255
+        if mask_image is not None:
+            mask_latent = get_image_latent(mask_image, sample_size=sample_size)[:, :1, 0]
+        else:
+            mask_latent = torch.ones([1, 1, sample_size[0], sample_size[1]]) * 255
 
-    if control_image is not None:
-        control_image = get_image_latent(control_image, sample_size=sample_size)[:, :, 0]
+        if control_image_path is not None:
+            control_latent = get_image_latent(control_image_path, sample_size=sample_size)[:, :, 0]
+        else:
+            control_latent = None
 
-    sample = pipeline(
-        prompt      = prompt, 
-        negative_prompt = negative_prompt,
-        height      = sample_size[0],
-        width       = sample_size[1],
-        generator   = generator,
-        guidance_scale = guidance_scale,
-        image               = inpaint_image,
-        mask_image          = mask_image,
-        control_image       = control_image,
-        num_inference_steps = num_inference_steps,
-        control_context_scale = control_context_scale,
-    ).images
+        return pipeline(
+            prompt=prompt_text,
+            negative_prompt=negative_prompt,
+            height=sample_size[0],
+            width=sample_size[1],
+            generator=generator,
+            guidance_scale=guidance_scale,
+            image=inpaint_latent,
+            mask_image=mask_latent,
+            control_image=control_latent,
+            num_inference_steps=num_inference_steps,
+            control_context_scale=control_context_scale,
+        ).images
 
 if lora_path is not None:
     pipeline = unmerge_lora(pipeline, lora_path, lora_weight, device=device, dtype=weight_dtype)
 
-def save_results():
+def save_results(sample, file_stem=None):
     if not os.path.exists(save_path):
         os.makedirs(save_path, exist_ok=True)
 
-    index = len([path for path in os.listdir(save_path)]) + 1
-    prefix = str(index).zfill(8)
-    video_path = os.path.join(save_path, prefix + ".png")
+    if file_stem is None:
+        index = len([path for path in os.listdir(save_path)]) + 1
+        file_stem = str(index).zfill(8)
+    video_path = os.path.join(save_path, f"{file_stem}.png")
     image = sample[0]
     image.save(video_path)
 
 if ulysses_degree * ring_degree > 1:
     import torch.distributed as dist
     if dist.get_rank() == 0:
-        save_results()
+        for item in batch_inputs:
+            single_sample = run_single_generation(item["prompt"], item["control_image"])
+            save_results(single_sample, None if item["name"] == "single" else item["name"])
 else:
-    save_results()
+    for item in batch_inputs:
+        single_sample = run_single_generation(item["prompt"], item["control_image"])
+        save_results(single_sample, None if item["name"] == "single" else item["name"])
